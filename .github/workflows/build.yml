@@ -1,0 +1,138 @@
+name: Build iGreenLight 30 fps
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Fetch and patch iGreenLight v0.8.0
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v0.8.0 https://github.com/andreencar/iGreenLight.git source
+          cd source
+          test "$(git rev-parse HEAD)" = 4ce8d13197eafbbc1e4caa9951bd72b62f96748e
+          cat > /tmp/forced30.patch <<'PATCH'
+          diff --git a/Sources/Render/FrameGeneration.swift b/Sources/Render/FrameGeneration.swift
+          index 5c69629..0f04162 100644
+          --- a/Sources/Render/FrameGeneration.swift
+          +++ b/Sources/Render/FrameGeneration.swift
+          @@ -100,6 +100,32 @@ enum FrameCadence {
+               static let moving: ClosedRange<Int32> = 1200...11_250
+           }
+           
+          +/// Optional diagnostic for a 30 fps game carried by a 60 fps stream. Retain one
+          +/// timestamp phase, not every second *received* packet: a missing frame must not flip it.
+          +/// An already-30 fps stream advances two slots and is therefore retained.
+          +struct Forced30Cadence {
+          +    private var lastRTP: UInt32?
+          +    private var phase = 0
+          +
+          +    mutating func accepts(_ rtp: UInt32) -> Bool {
+          +        guard let last = lastRTP else {
+          +            lastRTP = rtp
+          +            phase = 0
+          +            return true
+          +        }
+          +        let ticks = Int32(truncatingIfNeeded: rtp &- last)
+          +        guard ticks > 0 else { return false }
+          +        lastRTP = rtp
+          +        if ticks > FrameCadence.moving.upperBound {
+          +            phase = 0
+          +            return true
+          +        }
+          +        let slots = max(1, Int((Double(ticks) / Double(FrameCadence.slot)).rounded()))
+          +        phase = (phase + slots) % 2
+          +        return phase == 0
+          +    }
+          +}
+          +
+           /// When to show a frame, going by its RTP timestamp and not by when it happened to arrive.
+           ///
+           /// Frames reach the app unevenly (the network holds one back, the next is on its heels), and shown as they
+          diff --git a/Sources/Render/MetalVideoRenderer.swift b/Sources/Render/MetalVideoRenderer.swift
+          index 8750479..9a54932 100644
+          --- a/Sources/Render/MetalVideoRenderer.swift
+          +++ b/Sources/Render/MetalVideoRenderer.swift
+          @@ -226,11 +226,16 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
+                   lock.lock(); defer { lock.unlock() }; return smartStatus
+               }
+               /// Frame generation's state for the stats overlay: whether it is generating, how, and what it costs.
+          -    var frameGenerationStatus: String { frameGenerator.status }
+          +    var frameGenerationStatus: String {
+          +        (force30Input ? "forced 30 fps input; " : "") + frameGenerator.status
+          +    }
+               /// The game's own frame rate and the one shown, for the counter over the picture.
+               let frameCounter = FrameCounter()
+               /// Decoder thread only.
+               private var repeatWatch = RepeatWatch()
+          +    /// Opt-in, via a launch argument; automatic detection is unchanged otherwise.
+          +    private let force30Input = !CommandLine.arguments.contains("--auto-fps")
+          +    private var forced30Cadence = Forced30Cadence()
+               var timingSummary: String { timing.current }
+               /// Average GPU time per frame (ms) over the last reporting window of `FrameTiming`; nil until one has closed.
+               var recentGPUMs: Double? { timing.recentGPU }
+          @@ -400,6 +405,13 @@ final class MetalVideoRenderer: NSObject, RTCVideoRenderer, MTKViewDelegate {
+                   lock.unlock()
+                   // Every pixel of the frame against the one before, once, for whoever asks whether it is a new picture.
+                   let generating = frameGenerator.mode != .off
+          +        // Discard the extra stream slots *before* the repeat detector and generator.
+          +        // Leave arrival tracking above intact, and do not limit the stream when FG is off.
+          +        if force30Input && generating {
+          +            guard forced30Cadence.accepts(rtp) else { return }
+          +        } else {
+          +            forced30Cadence = Forced30Cadence()
+          +        }
+                   var change: LumaChange?
+                   if generating || frameCounter.enabled {
+                       change = repeatWatch.change(to: (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer)
+          diff --git a/Tests/iGreenLightTests/FrameGenerationTests.swift b/Tests/iGreenLightTests/FrameGenerationTests.swift
+          index 2e46cc3..34430c8 100644
+          --- a/Tests/iGreenLightTests/FrameGenerationTests.swift
+          +++ b/Tests/iGreenLightTests/FrameGenerationTests.swift
+          @@ -75,6 +75,25 @@ import WebRTC
+                   #expect(FrameGenPlan(width: 1280, height: 720, mode: .balanced)?.unscaled == true)
+               }
+           
+          +    @Test func forced30KeepsOneRTPPhaseEvenAfterLoss() {
+          +        var cadence = Forced30Cadence()
+          +        let input: [UInt32] = [0, 1500, 3000, 6000, 7500, 9000, 10500]
+          +        var accepted: [UInt32] = []
+          +        for rtp in input { if cadence.accepts(rtp) { accepted.append(rtp) } }
+          +        #expect(accepted == [0, 3000, 6000, 9000])
+          +    }
+          +
+          +    @Test func forced30RetainsNative30AndHandlesTimestampWrap() {
+          +        var cadence = Forced30Cadence()
+          +        let start = UInt32.max - 1499
+          +        #expect(cadence.accepts(start))
+          +        #expect(!cadence.accepts(start &+ 1500))
+          +        #expect(cadence.accepts(start &+ 3000))
+          +        #expect(cadence.accepts(start &+ 6000))
+          +        #expect(!cadence.accepts(start &+ 6000))
+          +        #expect(cadence.accepts(start &+ 24000))
+          +    }
+          +
+               // MARK: When to generate
+           
+               /// Every pixel is compared: a repeat stays a repeat when the encoder touched it up, and a new picture is
+          PATCH
+          git apply --check /tmp/forced30.patch
+          git apply /tmp/forced30.patch
+      - name: Build separately (ad hoc signed)
+        working-directory: source
+        run: |
+          xcodebuild -version
+          xcodebuild -project iGreenLight.xcodeproj -scheme iGreenLight -configuration Debug -derivedDataPath build -destination 'platform=macOS,arch=arm64' build
+          mkdir -p "$RUNNER_TEMP/output"
+          ditto -c -k --sequesterRsrc --keepParent build/Build/Products/Debug/iGreenLight.app "$RUNNER_TEMP/output/iGreenLight-30fps.zip"
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: iGreenLight-30fps
+          path: ${{ runner.temp }}/output/iGreenLight-30fps.zip
+          if-no-files-found: error
+          retention-days: 7
